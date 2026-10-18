@@ -1,0 +1,132 @@
+# CI for this fork. Upstream's workflows are left untouched (and disabled in
+# the repo settings) so that rebasing onto upstream never conflicts here.
+name: Fork
+on:
+  push:
+    branches:
+      - patches
+    tags:
+      - 'v*-le.*'
+  pull_request:
+    branches:
+      - patches
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  MSRV: "1.90"
+  RUST_BACKTRACE: 1
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      HELIX_LOG_LEVEL: info
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          toolchain: ${{ env.MSRV }}
+          components: clippy
+          cache-key: fork
+          cache-grammars: 'true'
+
+      - name: Run cargo test
+        run: cargo test --workspace
+
+      - name: Run cargo integration-test
+        run: cargo integration-test
+
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  dist:
+    name: Dist (${{ matrix.build }})
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [test]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Older Ubuntu keeps the glibc requirement low, same as upstream.
+          - build: x86_64-linux
+            os: ubuntu-22.04
+          # macos-latest runners are Apple Silicon.
+          - build: aarch64-macos
+            os: macos-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          toolchain: ${{ env.MSRV }}
+          cache-key: dist
+          cache-grammars: 'true'
+
+      - name: Build release binary
+        run: cargo build --profile opt --locked
+
+      - name: Build archive
+        shell: bash
+        run: |
+          set -ex
+          pkgname="helix-${GITHUB_REF_NAME}-${{ matrix.build }}"
+          mkdir -p "$pkgname/contrib" dist
+          cp target/opt/hx LICENSE README.md "$pkgname/"
+          cp -r contrib/completion "$pkgname/contrib/"
+          rm -rf runtime/grammars/sources
+          cp -r runtime "$pkgname/"
+          tar cJf "dist/$pkgname.tar.xz" "$pkgname"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bins-${{ matrix.build }}
+          path: dist
+
+  release:
+    name: Release
+    needs: [dist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List carried patches
+        run: |
+          git fetch --no-tags https://github.com/helix-editor/helix.git master
+          {
+            echo "Patches on top of upstream \`$(git merge-base FETCH_HEAD HEAD | cut -c1-10)\`:"
+            echo
+            git log --reverse --format='- %h %s' FETCH_HEAD..HEAD
+          } > notes.md
+          cat notes.md
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --notes-file notes.md
